@@ -1,0 +1,33 @@
+{
+  "name": "workspace-desktop",
+  "version": "1.0.0",
+  "description": "Offline desktop workspace",
+  "author": "Workspace Desktop",
+  "private": true,
+  "main": "app/main.cjs",
+  "scripts": {
+    "dist": "electron-builder --win portable --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "^45.0.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "org.workspace.local.desktop",
+    "productName": "Workspace Desktop",
+    "files": [
+      "app/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "artifactName": "Workspace-Portable.exe",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Workspace-Portable.exe"
+    }
+  }
+}

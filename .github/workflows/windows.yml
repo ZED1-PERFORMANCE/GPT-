@@ -68,5 +68,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sed -i 's/\r$//' SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           gh release create "desktop-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" Workspace-Portable.exe verified.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Workspace Desktop · Windows x64 #$GITHUB_RUN_NUMBER" --notes "Portable x64 desktop. Unsigned. Includes local storage and offline import. No user data included."
