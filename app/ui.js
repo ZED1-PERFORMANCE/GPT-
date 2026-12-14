@@ -67,10 +67,10 @@ function home(){
  const empty=!Object.keys(specs).some(k=>data[k].length)
  const pending=data.tasks.filter(x=>!['completed','archived'].includes(x.status))
  const short=(t,rows,none)=>`<div class="card">${row('<h3>'+names[t]+'</h3>',go(t,'查看全部 →','link'))}${rows.slice(0,5).map(r=>`<div class="line">${row(btn('view',String(title(r)).slice(0,26),t+':'+r.id,'link'),badge(r.status||'—'))}</div>`).join('')||hint(none)}</div>`
- return `<div class="hero"><small>WORKSPACE　 /　 ${day()}</small><h2>${empty?'从已有的工作开始':'今天，先完成一件事'}</h2>${hint(empty?'选择旧版项目根目录，核对记录数后导入。原文件会留在原处，也可以直接新建任务。':'还有 '+pending.length+' 件任务待处理。记录行动结果，把有效经验整理成可复用的规则。')}${group(empty?btn('import','导入旧工作区 →'):btn('edit','＋ 新建任务','tasks'),empty?btn('edit','新建任务','tasks'):go('studio','打开创作室'))}</div>
+ return `<div class="hero"><small>WORKSPACE　 /　 ${day()}</small><h2>${empty?'从已有的工作开始':'今天，先完成一件事'}</h2>${hint(empty?'选择旧版项目根目录，核对记录数后导入。原文件会留在原处，也可以直接新建任务。':'还有 '+pending.length+' 件任务待处理。记录行动结果，把有效经验整理成可复用的规则。')}${group(empty?btn('setup','复制到桌面并导入 v0.3 →'):btn('edit','＋ 新建任务','tasks'),empty?btn('edit','新建任务','tasks'):go('studio','打开创作室'))}</div>
  <div class="grid">${card('待处理任务',pending.length)}${card('已确认知识',data.knowledge.filter(r=>r.status==='confirmed').length)}${card('启用中的 Skills',data.skills.filter(r=>r.status==='active').length)}${card('视频样本',data.videos.length)}</div>
  <div class="split">${short('tasks',pending,'新建任务，写下今天要验证的目标。')}${short('knowledge',data.knowledge,'导入资料，确认后可用于长期记忆。')}</div>
- <div class="card">${row('<h3>数据管理</h3>',group(btn('import','导入旧工作区'),btn('backup','备份到文件'),go('settings','更多设置')))}</div>`
+ <div class="card">${row('<h3>数据管理</h3>',group(btn('setup','桌面迁移'),btn('check','本地自检'),btn('backup','备份到文件'),go('settings','更多设置')))}</div>`
 }
 
 
@@ -119,7 +119,7 @@ function captions(text=''){
  form('caption',field('seconds','每条时长（秒）','number',3,{required:true})+field('text','字幕内容','area',text,{required:true,rows:13}),'预览字幕')+'</div>'
 }
 function preferences(){
- return `<div class="card"><h3>备份与恢复</h3>${hint('每天首次启动、导入前和恢复前都会自动备份。完整快照含资料与附件，不含密钥。快照未加密，请妥善保存并定期另存至其他磁盘。')}${group(btn('backup','备份到文件','','primary'),btn('folder','自动备份目录'),btn('restore','从快照恢复'),btn('import','导入 v0.3 根目录'))}<br>${group(go('imports'),go('revisions'),go('usage'),btn('test','模型连接测试'))}</div>
+ return `<div class="card"><h3>备份与恢复</h3>${hint('每天首次启动、导入前和恢复前都会自动备份。完整快照含资料与附件，不含密钥。快照未加密，请妥善保存并定期另存至其他磁盘。')}${group(btn('backup','备份到文件','','primary'),btn('folder','自动备份目录'),btn('restore','从快照恢复'),btn('import','导入 v0.3 根目录'))}<br>${group(btn('desktop','复制到桌面'),btn('check','本地自检'),go('imports'),go('revisions'),go('usage'),btn('test','模型连接测试'))}</div>
  <div class="split">${['deepseek','openai'].map(k=>`<div class="card">${row(`<h3>${k==='deepseek'?'DeepSeek':'OpenAI'}</h3>`,badge(settings[k]?'已配置':'未配置'))}${form('config',field('model','模型 ID','text',settings[k],{wide:true,required:true})+field('key','API 密钥（使用本机加密）','password','',{wide:true,required:true}),'保存配置',k)}<br>${btn('clear','移除配置',k,'danger')}</div>`).join('')}</div>`
 }
 function render(){
@@ -157,6 +157,11 @@ function srt(text,sec){
 
 async function action(b){
  const {act,id:key}=b.dataset,[t,id]=key.split(':'),r=id?get(t,id):null
+ if(['setup','check','import'].includes(act)){
+  const result=await call(act)
+  if(result){await refresh();details(result.title,result.body)}
+  return
+ }
  if(act==='go')return nav(key)
  if(act==='close')return modal.close()
  if(act==='more'){limit+=45;return list()}
@@ -185,7 +190,7 @@ async function action(b){
  }else if(act==='clear'){
   if(!confirm('确认移除本机保存的密钥？'))return
   await call('config',{provider:key,clear:true});msg='已移除'
- }else if(['import','restore','backup','upload','folder'].includes(act)){
+ }else if(['desktop','restore','backup','upload','folder'].includes(act)){
   msg=await call(act)
   if(act==='folder'){if(msg)throw Error(msg);return}
   if(!msg)return

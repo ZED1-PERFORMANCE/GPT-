@@ -34,8 +34,10 @@ function verify(file){
  const db=new DatabaseSync(file,{readOnly:true,allowExtension:false})
  try{db.exec('PRAGMA trusted_schema=OFF');return inspect(db)}finally{db.close()}
 }
+const schema="PRAGMA user_version=1;CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)), UNIQUE(kind,id));CREATE UNIQUE INDEX live ON records(json_extract(body,'$.slug')) WHERE kind='skills' AND json_extract(body,'$.status')='active';CREATE TABLE files(id TEXT PRIMARY KEY,hash TEXT NOT NULL,bytes BLOB NOT NULL);CREATE TABLE originals(hash TEXT PRIMARY KEY,content BLOB NOT NULL)"
 class Store{
  constructor(dir){
+  if(dir===null){this.db=new DatabaseSync(':memory:');this.db.exec('PRAGMA trusted_schema=OFF;PRAGMA temp_store=MEMORY');this.db.exec(schema);return}
   fs.mkdirSync(dir,{recursive:true});this.dir=dir;this.backups=join(dir,'backups')
   fs.mkdirSync(this.backups,{recursive:true})
   const file=join(dir,'workspace.sqlite')
@@ -43,7 +45,7 @@ class Store{
    check(!fs.existsSync(join(dir,'initialized')),'找不到原数据库，已停止自动初始化')
    const tmp=file+'.'+uuid()
    const fresh=new DatabaseSync(tmp)
-   try{fresh.exec("PRAGMA user_version=1;CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)), UNIQUE(kind,id));CREATE UNIQUE INDEX live ON records(json_extract(body,'$.slug')) WHERE kind='skills' AND json_extract(body,'$.status')='active';CREATE TABLE files(id TEXT PRIMARY KEY,hash TEXT NOT NULL,bytes BLOB NOT NULL);CREATE TABLE originals(hash TEXT PRIMARY KEY,content BLOB NOT NULL)")}finally{fresh.close()}
+   try{fresh.exec(schema)}finally{fresh.close()}
    verify(tmp);fs.renameSync(tmp,file)
   }
   this.db=new DatabaseSync(file)
@@ -117,6 +119,9 @@ class Store{
   const data=child(dir,'data'),raw=fs.readFileSync(child(data,'db.json')),hash=sha(raw)
   const doc=JSON.parse(raw.toString('utf8').replace(/^\uFEFF/,''))
   const d=doc.database||doc
+  check(plain(d)&&legacy.some(k=>Array.isArray(d[k])),'未找到可识别的旧版集合，导入已取消')
+  const missing=legacy.filter(k=>!Object.hasOwn(d,k))
+  for(const k of missing)d[k]=[]
   for(const k of legacy){
    check(Array.isArray(d[k]),'缺少旧库集合 '+k)
    const ids=new Set()
@@ -137,11 +142,16 @@ class Store{
     }
    }
   }
-  return {d,raw,hash,files,sources,counts:Object.fromEntries(legacy.map(k=>[k,d[k].length]))}
+  return {dir,d,raw,hash,files,sources,missing,counts:Object.fromEntries(legacy.map(k=>[k,d[k].length]))}
  }
  importAll(plan){
   const {d,raw,hash,files,sources,counts}=plan
-  if(this.db.prepare('SELECT hash FROM originals WHERE hash=?').get(hash))return '同一旧库已经导入，未重复写入'
+  const known=!!this.db.prepare('SELECT hash FROM originals WHERE hash=?').get(hash)
+  const manifest=trace(plan)
+  if(known && this.list('imports').some(r=>r.manifest===manifest)){
+   compare(this,plan)
+   return '同一旧库已经导入，未重复写入'
+  }
   this.backup('before-import')
   return this.tx(()=>{
    for(const [name,file] of files)this.blob(name,fs.readFileSync(file))
@@ -152,8 +162,10 @@ class Store{
     check(JSON.stringify(this.get(k,x.id))===JSON.stringify(x),'迁移校验失败')
    }
    for(const v of sources)if(!this.list('sources').some(x=>x.hash===v.hash&&x.slug===v.slug))this.add('sources',v)
-   this.db.prepare('INSERT INTO originals VALUES(?,?)').run(hash,raw)
-   this.add('imports',{counts,hash,files:files.length,sources:sources.length})
+   if(!known)this.db.prepare('INSERT INTO originals VALUES(?,?)').run(hash,raw)
+   compare(this,plan)
+   check(manifest===trace(this.readImport(plan.dir)),'导入时原目录发生变化，请关闭旧软件后再试')
+   this.add('imports',{counts,hash,manifest,files:files.length,sources:sources.length,missing:plan.missing})
    inspect(this.db);return '导入完成，原件保持不变'
   })
  }
@@ -165,7 +177,7 @@ class Store{
   return file
  }
  restore(file){
-  verify(file);this.backup('before-restore')
+  verify(file);if(this.dir)this.backup('before-restore')
   const from=new DatabaseSync(file,{readOnly:true})
   try{
    from.exec('PRAGMA trusted_schema=OFF;BEGIN')
@@ -182,4 +194,48 @@ class Store{
  }
  close(){this.db.close()}
 }
-module.exports={Store,verify,check,sha,uuid,now,legacy}
+function trace(plan){
+ return sha(JSON.stringify([plan.hash,plan.files.map(([n,f])=>[n,sha(fs.readFileSync(f))]).sort(),plan.sources.map(s=>[s.slug,s.hash]).sort()]))
+}
+function compare(store,plan){
+ const source=store.db.prepare('SELECT content FROM originals WHERE hash=?').get(plan.hash)
+ check(source&&sha(source.content)===plan.hash,'旧库原件校验失败')
+ for(const t of legacy)for(const item of plan.d[t]){
+  check(JSON.stringify(store.get(t,item.id))===JSON.stringify(item),'存在已修改或缺失的记录，未覆盖。请核对 '+t+' / '+item.id)
+ }
+ const files=store.db.prepare('SELECT hash,bytes FROM files WHERE id=?')
+ for(const [name,path] of plan.files){
+  const copy=files.get(name)
+  check(copy&&sha(copy.bytes)===sha(fs.readFileSync(path)),'附件核对未通过 '+name)
+ }
+ const sources=store.list('sources')
+ for(const s of plan.sources)check(sources.some(v=>v.slug===s.slug&&v.hash===s.hash&&v.content===s.content),'规则原稿核对未通过 '+s.slug)
+}
+function selfTest(store,plan){
+ const file=store.backup(plan?'after-import':'check')
+ const reopened=new Store(store.dir)
+ const scratch=new Store(null)
+ try{
+  const all=store.all()
+  check(JSON.stringify(all)===JSON.stringify(reopened.all()),'重新打开数据库后数据不一致')
+  if(plan)compare(reopened,plan)
+  scratch.restore(file)
+  check(JSON.stringify(scratch.all())===JSON.stringify(all),'快照恢复结果不一致')
+  if(plan)compare(scratch,plan)
+  const test=scratch.add('tasks',{title:'write-read-test'})
+  scratch.revise('tasks',test.id,{status:'completed'})
+  check(scratch.get('tasks',test.id).status==='completed','任务更新未通过')
+  scratch.remove('tasks',test.id)
+  check(!scratch.get('tasks',test.id),'任务删除未通过')
+  check(JSON.stringify(store.all())===JSON.stringify(all),'原库有变化，请复核')
+  const labels=['对标账号','视频样本','分析报告','模型用量','长期知识','任务记录','Skills','版本记录']
+  const lines=legacy.map((k,i)=>labels[i]+'　'+(plan?plan.counts[k]+' / ':'')+all[k].length)
+  const extra=plan?Object.keys(plan.d).filter(k=>!legacy.includes(k)):[]
+  return [plan?'已按 ID 逐条核对原记录和内容。左列为核对通过数，右列为当前库总数。':'当前工作区记录数',...lines,
+   ...(plan?['附件逐个校验通过　'+plan.files.length,'规则原稿核对通过　'+plan.sources.length,
+    plan.missing.length?'源文件未含这些集合，按空集合处理　'+plan.missing.join('、'):'',
+    extra.length?'仅随原始 JSON 保留的额外字段　'+extra.join('、'):'']:[]),
+   '✓ SQLite 完整性与重新打开','✓ 快照恢复到隔离内存库并核对','✓ 在副本中新建、修改和删除任务','备份位置　'+file].filter(Boolean).join('\n')
+ }finally{scratch.close();reopened.close()}
+}
+module.exports={Store,selfTest,verify,check,sha,uuid,now,legacy}

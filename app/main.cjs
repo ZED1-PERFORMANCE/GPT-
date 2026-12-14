@@ -1,7 +1,7 @@
 'use strict'
 const {app,BrowserWindow,dialog,ipcMain,safeStorage,shell}=require('electron')
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict')
-const {Store,verify,check,sha,uuid,now,legacy}=require('./store.cjs')
+const {Store,selfTest,verify,check,sha,uuid,now,legacy}=require('./store.cjs')
 const {join}=path, testing=process.argv.includes('--verify-desktop')&&!!process.env.DESK_TEST_ROOT
 const dir=testing?fs.mkdtempSync(join(process.env.DESK_TEST_ROOT,'sandbox-')):join(app.getPath('appData'),'WorkspaceDesktop')
 fs.mkdirSync(dir,{recursive:true});app.setPath('userData',dir)
@@ -121,6 +121,46 @@ function importRows(t,rows){
   return count
  })
 }
+function desktopCopy(folder){
+ const file=process.env.PORTABLE_EXECUTABLE_FILE
+ check(file&&path.isAbsolute(file)&&path.extname(file).toLowerCase()==='.exe'&&fs.statSync(file).isFile(),'请直接启动便携版 EXE')
+ const fingerprint=sha(fs.readFileSync(file))
+ if(path.dirname(fs.realpathSync(file)).toLowerCase()===fs.realpathSync(folder).toLowerCase())return file
+ const names=['Workspace-Portable.exe','Workspace-'+app.getVersion()+'-'+fingerprint.slice(0,10)+'.exe']
+ for(const n of names){
+  const dest=join(folder,n)
+  if(fs.existsSync(dest)){
+   if(fs.lstatSync(dest).isFile()&&sha(fs.readFileSync(dest))===fingerprint)return dest
+   continue
+  }
+  fs.copyFileSync(file,dest,fs.constants.COPYFILE_EXCL)
+  check(sha(fs.readFileSync(dest))===fingerprint,'桌面文件校验未通过')
+  return dest
+ }
+ throw Error('桌面有同名文件，已保留原文件')
+}
+function report(db,title,body){
+ const file=join(db.backups,'report-'+Date.now()+'-'+uuid()+'.txt')
+ const text=title+'\n'+new Date().toLocaleString('zh-CN')+'\n\n'+body
+ try{fs.writeFileSync(file,'\uFEFF'+text,{flag:'wx'});return {title,body:text+'\n报告位置　'+file}}
+ catch(e){return {title,body:text+'\n无法另存报告　'+e.message}}
+}
+function migrate(store,plan,desktop){
+ const lines=[]
+ let success=false
+ try{
+  if(desktop){
+   try{lines.push('桌面文件已核对　'+desktopCopy(desktop))}
+   catch(e){lines.push('桌面复制未完成　'+e.message)}
+  }
+  if(plan){lines.push(store.importAll(plan));success=true}
+  lines.push(selfTest(store,plan))
+  return report(store,plan?'数据迁移核对通过':'本地自检通过',lines.join('\n'))
+ }catch(e){
+  lines.push(e.message)
+  return report(store,success?'导入已提交，后续自检未通过':plan?'未完成导入，请核对原目录':'自检未通过',lines.join('\n'))
+ }
+}
 function handle(op,b){
  if(op==='all')return {data:db.all(),settings:settings()}
  if(op==='memory')return memory(b.text)
@@ -151,11 +191,20 @@ function handle(op,b){
   check(!generating,'请等生成结束');const f=pick(false,[{name:'数据快照',extensions:['fgos']}])
   if(f&&ask('恢复整个工作区？当前库会先自动备份。',f+'\n'+verify(f).map(x=>x.kind+' '+x.n).join(' · '))){db.restore(f);return '已恢复'}return
  }
- if(op==='import'){
-  check(!generating,'请等生成结束');const folder=pick(true)
+ if(op==='desktop'){
+  if(ask('将当前便携版复制到桌面？','不会覆盖已有的其他文件。'))return '桌面文件已核对　'+desktopCopy(app.getPath('desktop'))
+  return
+ }
+ if(op==='check'||op==='import'||op==='setup'){
+  check(!generating,'请等生成结束')
+  if(op==='check')return migrate(db,null,null)
+  const folder=dialog.showOpenDialogSync(win,{title:'选择含 data/db.json 的 v0.3 项目根文件夹',properties:['openDirectory']})?.[0]
   if(!folder)return
-  const plan=db.readImport(folder)
-  if(ask('合并旧版记录？原文件保持不变。',folder+'\n'+Object.entries(plan.counts).map(x=>x.join(' ')).join(' · ')+'\n原稿 '+plan.sources.length+' · 附件 '+plan.files.length))return db.importAll(plan)
+  try{
+   const plan=db.readImport(folder)
+   const count=Object.values(plan.counts).reduce((a,b)=>a+b,0)
+   if(ask(op==='setup'?'复制到桌面、导入并自检？':'合并旧版记录并自检？',folder+'\n记录 '+count+' 条 · 原稿 '+plan.sources.length+' 份 · 附件 '+plan.files.length+' 个\n原目录保持不变。合并前先备份。'+(plan.missing.length?'\n源文件未包含 '+plan.missing.join('、'):'')))return migrate(db,plan,op==='setup'?app.getPath('desktop'):null)
+  }catch(e){return report(db,'未开始导入','请选择包含 data/db.json 的完整原目录。请先退出旧版。\n'+e.message)}
   return
  }
  throw Error('未知操作')
@@ -185,7 +234,7 @@ else{
   win.webContents.on('will-navigate',e=>e.preventDefault())
   ipcMain.handle('workspace',(event,op,b)=>{check(event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame,'非法来源');return handle(op,b)})
   await win.loadFile(join(__dirname,'index.html'))
-  if(testing){await require('./verify.cjs')({db,win,handle,dir});db.close();db=null;app.quit()}
+  if(testing){await require('./verify.cjs')({db,win,handle,dir,desktopCopy,migrate});db.close();db=null;app.quit()}
  }).catch(e=>{
   if(testing)fs.writeFileSync(join(process.env.DESK_TEST_ROOT,'failure.txt'),String(e.stack))
   else dialog.showErrorBox('桌面程序启动失败',e.message)
